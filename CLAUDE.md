@@ -20,7 +20,11 @@ There is no test suite or CI. Local checks:
 - `bash -n entrypoint.sh` and `docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:stable /mnt/entrypoint.sh`
 - `docker build -t actions-template .`
 
-**There is no dry-run mode.** Running the container with real credentials pushes to production GitHub, GIN, and S3. Callers pin `templateflow/actions-template@main`, so every push to `main` here is deployed to all template repos on their next push. Test pieces by hand in the base image against HTTPS clones, without credentials.
+**There is no dry-run mode.** Running the container with real credentials pushes to production GitHub, GIN, and S3. Callers pin `templateflow/actions-template@main`, so every push to `main` here is deployed to all template repos on their next push. Test pieces by hand in the base image against HTTPS clones, without credentials. To run the whole script offline:
+- Point `git@github.com:templateflow/` at local mirrors with an `insteadOf` in a file passed as `GIT_CONFIG_SYSTEM`.
+- Stub `ssh` to run the `git@gin.g-node.org` commands on a local GIN mirror. git-annex does not pick git's longest `insteadOf` match, so it follows the script's own GIN rule.
+- Stub `ssh-agent`, `ssh-add`, `ssh-keyscan` and `aws`.
+- Put a `git-annex` wrapper that unsets the AWS variables first in `PATH`.
 
 ## Runtime contract
 
@@ -42,9 +46,10 @@ GIN answers 403 to HTTPS requests from GitHub runners (it works from elsewhere),
 
 1. Clone the template from GitHub and check out `GITHUB_SHA` on `GITHUB_REF_NAME`. `git annex init` auto-enables `gin-src` and `s3`; `gin-src` is registered if a template lacks it.
 2. Fetch and merge GIN's `git-annex` branch (it diverges from GitHub's when people push to GIN directly), `git annex get .` (export needs all content locally), copy missing content to GIN, push the branch to GIN.
-3. Before exporting, check every file: its S3 ETag must equal the local MD5 (size for multipart objects, which have no MD5 ETag) and its export key must have an S3 version ID for the live `s3` remote in its `*.log.rmet`. Otherwise delete the object with `aws s3api delete-object` (the AWS CLI is pip-installed by the `Dockerfile`; the image's curl 7.78 cannot sign S3 requests because it leaves `x-amz-content-sha256` unsigned) and `git annex setpresentkey <key> <s3-uuid> 0`, so that `git annex export <branch> --to s3` uploads it and logs a version ID.
-4. Push the `git-annex` branch to GIN and GitHub **after** the export, even a partial one. The export and location records (including S3 version IDs, in `*.log.rmet`) live only in that branch; pushing it earlier silently discards them (actions-template#3), after which `get` from `s3` fails with "unknown export location". Then re-run the ETag comparison and fail on any mismatch.
-5. Bump the superdataset gitlink with `git update-index --cacheinfo` (no submodule checkout, so `.gitmodules` is never touched), skipping if the current pointer already contains the commit, and retrying the push on races.
+3. Read what `export.log` records as exported to the live `s3` remote. If git-annex could not update that export (several recorded trees, an incompletely exported tree, or a changed or removed file whose key has no S3 version ID; see below), commit to the `git-annex` branch a newer record for every exporting repository saying that the empty tree is exported, so that git-annex exports as if for the first time. Then delete the objects at paths the template no longer has, and mark their keys absent from `s3` when they have no version ID.
+4. Check every file: its S3 ETag must equal the local MD5 (size for multipart objects, which have no MD5 ETag) and its export key must have an S3 version ID for the live `s3` remote in its `*.log.rmet`. Otherwise delete the object with `aws s3api delete-object` (the AWS CLI is pip-installed by the `Dockerfile`; the image's curl 7.78 cannot sign S3 requests because it leaves `x-amz-content-sha256` unsigned) and `git annex setpresentkey <key> <s3-uuid> 0`, so that `git annex export <branch> --to s3` uploads it and logs a version ID. After one such run every exported key has a version ID, so later runs skip step 3.
+5. Push the `git-annex` branch to GIN and GitHub **after** the export, even a partial one. The export and location records (including S3 version IDs, in `*.log.rmet`) live only in that branch; pushing it earlier silently discards them (actions-template#3), after which `get` from `s3` fails with "unknown export location". Then re-run the ETag comparison and fail on any mismatch.
+6. Bump the superdataset gitlink with `git update-index --cacheinfo` (no submodule checkout, so `.gitmodules` is never touched), skipping if the current pointer already contains the commit, and retrying the push on races.
 
 The superdataset push triggers `build-skeleton.yml` (skeleton zip to OSF, Python client update) and `check-s3.yml` there. Because the superdataset is updated last, it never points at commits whose content is missing from GIN or S3.
 
@@ -52,8 +57,9 @@ The superdataset push triggers `build-skeleton.yml` (skeleton zip to OSF, Python
 
 Verified against the git-annex sources for 8.20210803 (in the image) and 10.20261006 (latest); both behave the same.
 
-- `checkPresentExport` for S3 only HEADs the export path. When `export.log` lacks a record for the remote, any object already at a path is recorded as the current key **without uploading**, even if its content differs (10.x only adds a warning). The 2025-11 cleanup lost those records for many templates, which is why step 3 exists.
-- With `versioning=yes`, git-annex refuses to remove or replace an exported file whose key has no recorded S3 version ID ("no S3 version ID is recorded for this key"). Keys recorded by the bug above have none, so changing such a file makes the export fail until step 3 has re-uploaded it.
+- `checkPresentExport` for S3 only HEADs the export path. When `export.log` lacks a record for the remote, any object already at a path is recorded as the current key **without uploading**, even if its content differs (10.x only adds a warning). The 2025-11 cleanup lost those records for many templates, which is why step 4 exists.
+- With `versioning=yes`, git-annex refuses to remove, rename or replace an exported file whose key has no recorded S3 version ID ("no S3 version ID is recorded for this key"). There is no `--force`, and `versioning=` cannot be changed on an existing remote. Keys recorded by the bug above have none, so changing or removing such a file makes the export fail unless step 3 resets the export records.
+- `export.log` lines read `<timestamp>s <exporting repo uuid>:<remote uuid> <exported tree> [<incompletely exported tree> ...]`, and git-annex keeps the newest line per exporting repository. `git annex export` first adds the new tree as incomplete to its own record (with the empty tree as exported, for a fresh clone), and records the new tree as exported only once the removals and renames succeed, before uploading. A run that fails in between leaves two recorded trees, an "export conflict" that the next export resolves by removing every file of the template. Incompletely exported trees also make it remove temporary files.
 - Without credentials, `export` checks presence through the public URL and can print `export s3 <file> ok` without writing anything.
 - Non-annexed files are exported under `GIT--<blob sha>` keys.
 
