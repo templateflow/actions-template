@@ -1,0 +1,18 @@
+#!/bin/bash
+# Emulates ssh to git@gin.g-node.org by running the remote command locally on /mirrors/gin.
+# Options may come before or after the host; the command starts at the first other argument.
+host=""; cmd=()
+while (( $# )); do
+    case "$1" in
+        -O) exit 0 ;;
+        -[bcDEeFIiJLlmoPpQRSWw]) shift ;;
+        -*) ;;
+        *) if [[ -z "$host" ]]; then host=$1; else cmd=("$@"); break; fi ;;
+    esac
+    shift
+done
+[[ "$host" == git@gin.g-node.org ]] || { echo "ssh stub: refusing host $host" >&2; exit 255; }
+(( ${#cmd[@]} )) || exit 0
+c="${cmd[*]}"
+c="${c//\'\/templateflow\//\'/mirrors/gin/templateflow/}"
+exec sh -c "$c"
