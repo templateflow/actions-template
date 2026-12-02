@@ -141,9 +141,12 @@ export_tree() {
         case "${new}" in
             purge) continue ;;
             n/a)
-                # The newest commit that touched the path removed it: take it from its parent
-                c=$(git rev-list -1 "$1" -- "${old}")
-                entry=$( [[ -n "${c}" ]] && git ls-tree "${c}^" -- "${old}" 2> /dev/null || true)
+                # Its last version: the newest commit that touched the path and still has it.
+                # --full-history, because merges can hide the commits of a side branch.
+                entry=""
+                while read -r c && [[ -z "${entry}" ]]; do
+                    entry=$(git ls-tree "${c}" -- "${old}")
+                done < <(git rev-list --full-history "$1" -- "${old}")
                 ;;
             *) entry=$(git ls-tree "$1" -- "${new}") ;;
         esac
