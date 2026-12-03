@@ -4,6 +4,27 @@ This action propagates a push on a template repository (`templateflow/tpl-<Name>
 it syncs the template to g-Node/GIN, exports its tree to the `templateflow` S3 bucket, and points the
 superdataset (`templateflow/templateflow`) at the pushed commit.
 
+## Renamed and deleted files
+
+Released TemplateFlow clients list the files of every template, and download them from S3 by
+path, so a path that was ever exported stays on S3. A template records its renamed and deleted
+files in `.renames.tsv`, at its root, which keeps every row ever written:
+
+```tsv
+old_path	new_path
+tpl-X_from-Y_xfm.h5	tpl-X_from-Y_mode-image_xfm.h5
+tpl-X_res-1_desc-old_mask.nii.gz	n/a
+tpl-X_res-1_desc-wrong_T1w.nii.gz	purge
+```
+
+- A new path: the old path keeps serving the content the new path has now.
+- `n/a`: the file left the template, and its old path keeps serving its last content.
+- `purge`: the file left the template, and its old path is removed from S3.
+
+The action exports the template's tree plus these old paths, copies the rows into the
+superdataset's `renames.tsv` (with `tpl-X/` prefixes), and fails before exporting anything if
+the table is invalid or a file left the template without a row.
+
 ## Inputs
 
 The action reads its inputs from the environment and stops early if a required one is missing:
@@ -33,3 +54,10 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 ```
+
+## Testing
+
+`tests/e2e/run.sh [WORKDIR]` runs the action offline, with docker: GitHub and GIN are local
+repositories, and S3 is a [moto](https://github.com/getmoto/moto) server with a versioned bucket.
+It covers exports, renames, deletions (unrecorded, kept and purged), restoring purged paths, and
+invalid tables. CI runs it on every pull request.

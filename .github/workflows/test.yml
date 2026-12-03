@@ -1,0 +1,26 @@
+name: Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: ShellCheck
+        run: docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:v0.11.0 /mnt/entrypoint.sh /mnt/tests/e2e/run.sh /mnt/tests/e2e/stubs/ssh
+      - name: Offline end-to-end test (local GitHub and GIN, moto for S3)
+        run: tests/e2e/run.sh "${RUNNER_TEMP}/e2e"
+      - name: Upload the logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: e2e-logs
+          path: ${{ runner.temp }}/e2e/runs/*.log

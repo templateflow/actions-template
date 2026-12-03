@@ -42,18 +42,142 @@ push_annex_branch() {
     return 1
 }
 
-S3_URL="https://templateflow.s3.amazonaws.com/${TPL}"
+# S3_BASE_URL (and AWS_ENDPOINT_URL, read by the AWS CLI) only change for offline tests
+S3_URL="${S3_BASE_URL:-https://templateflow.s3.amazonaws.com}/${TPL}"
+RENAMES=.renames.tsv
 
-# Whether the S3 object for a checked-out file holds the same content.
+# MD5 and size of the content of a key: "<md5> <size>"
+key_md5_size() {
+    local f
+    if [[ "$1" =~ ^MD5E?-s([0-9]+)--([0-9a-f]{32}) ]]; then
+        echo "${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"
+    elif [[ "$1" == GIT--* ]]; then
+        echo "$(git cat-file blob "${1#GIT--}" | md5sum | cut -d' ' -f1) $(git cat-file -s "${1#GIT--}")"
+    else
+        f=$(git annex contentlocation "$1") || return 1
+        echo "$(md5sum < "${f}" | cut -d' ' -f1) $(stat -L -c %s "${f}")"
+    fi
+}
+
+# Whether the S3 object at a path of the export tree ($1) holds the content of its key ($2).
 # Multipart uploads have no MD5 ETag, so those are compared by size.
 s3_matches() {
-    local hdr etag
+    local hdr etag md5 size
     hdr=$(curl -sfI "${S3_URL}/${1//+/%2B}" | tr -d '\r') || return 1
+    read -r md5 size <<< "$(key_md5_size "$2")" || return 1
     etag=$(sed -n 's/^etag: "\(.*\)"$/\1/Ip' <<< "${hdr}")
     if [[ "${etag}" == *-* ]]; then
-        [[ "$(sed -n 's/^content-length: //Ip' <<< "${hdr}")" == "$(stat -L -c %s "$1")" ]]
+        [[ "$(sed -n 's/^content-length: //Ip' <<< "${hdr}")" == "${size}" ]]
     else
-        [[ "${etag}" == "$(md5sum < "$1" | cut -d' ' -f1)" ]]
+        [[ "${etag}" == "${md5}" ]]
+    fi
+}
+
+# Every path of a tree with its export key, as NUL-separated "<path>\t<key>" records
+tree_keys() {
+    local meta f mode sha
+    while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
+        read -r mode _ sha <<< "${meta}"
+        [[ "${mode}" == 160000 ]] && continue
+        printf '%s\t%s\0' "${f}" "$(blob_key "${mode}" "${sha}")"
+    done < <(git ls-tree -r -z "$1" | sed -z 's/\t/\x00/')
+}
+
+# A path that may be written in .renames.tsv: relative, no empty, dot or hidden parts
+valid_path() {
+    [[ "$1" =~ ^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*$ ]]
+}
+
+# The rows of the .renames.tsv of commit $1, as "<old_path>\t<new_path>" lines. Fails, listing
+# every problem, if the table is not valid. new_path is a path of the commit, "n/a" (deleted,
+# still served) or "purge" (deleted, removed from S3); old_path is no longer in the commit.
+read_renames() {
+    local n=0 errors=0 line old new extra
+    declare -A seen=()
+    git cat-file -e "$1:${RENAMES}" 2> /dev/null || return 0
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line=${line%$'\r'}
+        n=$((n + 1))
+        if (( n == 1 )); then
+            [[ "${line}" == $'old_path\tnew_path' ]] && continue
+            echo "${RENAMES}:1: the header must be 'old_path<TAB>new_path'" >&2
+            return 1
+        fi
+        [[ -z "${line}" ]] && continue
+        IFS=$'\t' read -r old new extra <<< "${line}"
+        if [[ -z "${old}" || -z "${new}" || -n "${extra}" ]]; then
+            echo "${RENAMES}:${n}: expected two tab-separated columns" >&2
+            errors=$((errors + 1)); continue
+        fi
+        if ! valid_path "${old}"; then
+            echo "${RENAMES}:${n}: invalid old_path '${old}'" >&2
+            errors=$((errors + 1))
+        elif [[ -n "${seen[${old}]:-}" ]]; then
+            echo "${RENAMES}:${n}: '${old}' is listed twice" >&2
+            errors=$((errors + 1))
+        elif git cat-file -e "$1:${old}" 2> /dev/null; then
+            echo "${RENAMES}:${n}: '${old}' is still in the template" >&2
+            errors=$((errors + 1))
+        fi
+        seen["${old}"]=1
+        if [[ "${new}" != n/a && "${new}" != purge ]] \
+            && [[ "$(git cat-file -t "$1:${new}" 2> /dev/null)" != blob ]]; then
+            echo "${RENAMES}:${n}: '${new}' is not a file of the template (write n/a or purge for a deletion)" >&2
+            errors=$((errors + 1))
+        fi
+        printf '%s\t%s\n' "${old}" "${new}"
+    done < <(git cat-file blob "$1:${RENAMES}")
+    (( errors == 0 )) || { echo "${RENAMES} has ${errors} problem(s)" >&2; return 1; }
+}
+
+# The tree to export: the tree of commit $1, plus each old path of the rows read from stdin,
+# with the current content of its new path (renames) or its last content (n/a). Purged paths
+# are left out, so that git annex export removes them.
+export_tree() {
+    local idx old new entry mode sha c tree
+    idx="$(git rev-parse --absolute-git-dir)/export-tree.index"
+    GIT_INDEX_FILE="${idx}" git read-tree "$1"
+    while IFS=$'\t' read -r old new; do
+        case "${new}" in
+            purge) continue ;;
+            n/a)
+                # Its last version: the newest commit that touched the path and still has it.
+                # --full-history, because merges can hide the commits of a side branch.
+                entry=""
+                while read -r c && [[ -z "${entry}" ]]; do
+                    entry=$(git ls-tree "${c}" -- "${old}")
+                done < <(git rev-list --full-history "$1" -- "${old}")
+                ;;
+            *) entry=$(git ls-tree "$1" -- "${new}") ;;
+        esac
+        if [[ -z "${entry}" ]]; then
+            echo "${RENAMES}: no earlier version of '${old}' in the history of ${1:0:7}" >&2
+            rm -f "${idx}"
+            return 1
+        fi
+        read -r mode _ sha _ <<< "${entry}"
+        GIT_INDEX_FILE="${idx}" git update-index --add --cacheinfo "${mode},${sha},${old}"
+    done
+    tree=$(GIT_INDEX_FILE="${idx}" git write-tree)
+    rm -f "${idx}"
+    echo "${tree}"
+}
+
+# Rewrite the superdataset's renames.tsv (in the current directory) with the rows of this
+# template read from file $1, prefixed with the template's directory, and stage it.
+update_root_renames() {
+    local rows
+    rows=$(
+        { [[ -f renames.tsv ]] && tail -n +2 renames.tsv | awk -F'\t' -v p="${TPL}/" 'index($1, p) != 1'
+          awk -F'\t' -v OFS='\t' -v p="${TPL}/" \
+              '{ print p $1, ($2 == "n/a" || $2 == "purge") ? $2 : p $2 }' "$1"
+        } | LC_ALL=C sort -u
+    )
+    if [[ -n "${rows}" ]]; then
+        printf 'old_path\tnew_path\n%s\n' "${rows}" > renames.tsv
+        git add renames.tsv
+    elif [[ -f renames.tsv ]]; then
+        git rm -q renames.tsv
     fi
 }
 
@@ -63,11 +187,6 @@ has_version_id() {
     # shellcheck disable=SC2016
     log=$(git annex examinekey --format='${hashdirlower}${key}.log.rmet' "$1")
     grep -q "${S3_UUID}" <<< "$(git cat-file -p "git-annex:${log}" 2> /dev/null)"
-}
-
-# Key under which git-annex exports a file (non-annexed files are exported as GIT--<blob sha>)
-export_key() {
-    git annex lookupkey "$1" 2> /dev/null || echo "GIT--$(git rev-parse "HEAD:$1")"
 }
 
 # Same, for a blob of any tree: <mode> <blob sha>. Annexed files are symlinks or pointer files
@@ -131,9 +250,16 @@ fi
 git fetch gin-src
 git annex merge
 
+# Old S3 keys of renamed and deleted files stay: they are exported along with the template
+echo "Reading ${RENAMES} ..."
+RENAME_ROWS="$(git rev-parse --absolute-git-dir)/renames.rows"
+read_renames "${SHA}" > "${RENAME_ROWS}"
+EXPORT_TREE=$(export_tree "${SHA}" < "${RENAME_ROWS}")
+echo "$(wc -l < "${RENAME_ROWS}") old path(s) recorded; export tree ${EXPORT_TREE}"
+
 echo "Retrieving annexed content ..."
 git annex enableremote s3
-git annex get .
+git annex get --branch "${EXPORT_TREE}"
 
 echo "Pushing to g-Node/GIN ..."
 git annex copy --to gin-src --not --in gin-src .
@@ -141,7 +267,6 @@ git push gin-src "${BRANCH}"
 
 echo "Exporting to S3 bucket ..."
 S3_UUID=$(git config remote.s3.annex-uuid)
-NEW_TREE=$(git rev-parse "${BRANCH}^{tree}")
 
 # git-annex first removes or replaces the files of the tree recorded as exported that changed,
 # and refuses to touch one whose key has no S3 version ID. Several recorded trees (left by a run
@@ -151,6 +276,22 @@ NEW_TREE=$(git rev-parse "${BRANCH}^{tree}")
 mapfile -t records < <(s3_export_records)
 mapfile -t old_trees < <(printf '%s\n' "${records[@]}" | awk 'NF { print $3 }' | sort -u)
 mapfile -t incomplete_trees < <(printf '%s\n' "${records[@]}" | awk '{ for (i = 4; i <= NF; i++) print $i }' | sort -u)
+
+# Released clients list every exported path: only paths recorded as purged may leave S3
+unrecorded=()
+for t in "${old_trees[@]}"; do
+    git cat-file -e "${t}^{tree}" 2> /dev/null || continue
+    while IFS= read -r -d '' f; do
+        awk -F'\t' -v f="${f}" '$1 == f && $2 == "purge" { found = 1 } END { exit !found }' \
+            "${RENAME_ROWS}" || unrecorded+=("${f}")
+    done < <(git diff-tree -r -z --no-renames --name-only --diff-filter=D "${t}" "${EXPORT_TREE}")
+done
+if (( ${#unrecorded[@]} )); then
+    printf 'Removed from the template but not recorded in %s: %s\n' "${RENAMES}" "${unrecorded[@]}"
+    echo "Add a row for each (old_path, then the new path, n/a to keep serving a deleted file, or purge to remove it from S3)."
+    exit 1
+fi
+
 reset=0
 if (( ${#old_trees[@]} > 1 || ${#incomplete_trees[@]} > 0 )); then
     reset=1
@@ -160,7 +301,7 @@ elif (( ${#old_trees[@]} == 1 )); then
             read -r mode _ sha _ <<< "${meta#:}"
             [[ "${mode}" == 160000 ]] && continue
             has_version_id "$(blob_key "${mode}" "${sha}")" || { reset=1; break; }
-        done < <(git diff-tree -r -z --no-renames --diff-filter=DMT "${old_trees[0]}" "${NEW_TREE}")
+        done < <(git diff-tree -r -z --no-renames --diff-filter=DMT "${old_trees[0]}" "${EXPORT_TREE}")
     else
         reset=1
     fi
@@ -171,7 +312,7 @@ if (( reset )); then
     declare -A removed=()
     for t in "${old_trees[@]}" "${incomplete_trees[@]}"; do
         if ! git cat-file -e "${t}^{tree}" 2> /dev/null; then
-            echo "WARNING: tree ${t} is not in the repository; S3 objects of files it has and ${BRANCH} lacks are left in place"
+            echo "WARNING: tree ${t} is not in the repository; S3 objects of files it has and the export tree lacks are left in place"
             continue
         fi
         while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
@@ -185,22 +326,22 @@ if (( reset )); then
             curl -sfI "${S3_URL}/${f//+/%2B}" > /dev/null || continue
             echo "Removing from S3: ${f}"
             aws s3api delete-object --region us-east-1 --bucket templateflow --key "${TPL}/${f}" > /dev/null
-        done < <(git diff-tree -r -z --no-renames --diff-filter=D "${t}" "${NEW_TREE}")
+        done < <(git diff-tree -r -z --no-renames --diff-filter=D "${t}" "${EXPORT_TREE}")
     done
 fi
 
 # git-annex takes any object already at an export path as current, whatever its content
 # (e.g. when export records were lost), and logs no version ID for it. Delete such objects
 # and mark their keys absent from S3, so that the export uploads them and logs version IDs.
-mapfile -d '' files < <(git ls-files -z)
-for f in "${files[@]}"; do
-    key=$(export_key "${f}")
-    s3_matches "${f}" && has_version_id "${key}" && continue
+mapfile -d '' entries < <(tree_keys "${EXPORT_TREE}")
+for e in "${entries[@]}"; do
+    f=${e%$'\t'*}; key=${e##*$'\t'}
+    s3_matches "${f}" "${key}" && has_version_id "${key}" && continue
     echo "Re-uploading to S3: ${f}"
     aws s3api delete-object --region us-east-1 --bucket templateflow --key "${TPL}/${f}" > /dev/null
     git annex setpresentkey "${key}" "${S3_UUID}" 0
 done
-git annex export "${BRANCH}" --to s3 && exported=1 || exported=0
+git annex export "${EXPORT_TREE}" --to s3 && exported=1 || exported=0
 
 # Publish the export and location records (also after a partial export),
 # or clones won't know what S3 and GIN hold
@@ -210,11 +351,11 @@ push_annex_branch origin
 
 echo "Verifying S3 export ..."
 stale=()
-for f in "${files[@]}"; do
-    s3_matches "${f}" || stale+=("${f}")
+for e in "${entries[@]}"; do
+    s3_matches "${e%$'\t'*}" "${e##*$'\t'}" || stale+=("${e%$'\t'*}")
 done
 if (( ${#stale[@]} )); then
-    printf 'S3 object does not match the checkout: %s\n' "${stale[@]}"
+    printf 'S3 object does not match the export tree: %s\n' "${stale[@]}"
     exit 1
 fi
 (( exported )) || { echo "git annex export failed"; exit 1; }
@@ -231,6 +372,7 @@ for _ in 1 2 3; do
         exit 0
     fi
     git update-index --cacheinfo "160000,${SHA},${TPL}"
+    update_root_renames "${RENAME_ROWS}"
     git commit -m "update(${TPL}): template action"
     git push origin HEAD && exit 0
     git fetch origin
