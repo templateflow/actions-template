@@ -214,6 +214,44 @@ s3_export_records() {
         END { for (p in rec) print rec[p] }'
 }
 
+# The live special remotes named s3, as lines of "<uuid> <public>" (public: the value of public=,
+# or - when unset): the newest remote.log line of each UUID, without the UUIDs whose newest
+# trust.log line marks them dead (X). There should be one (CLAUDE.md), but merging GIN's git-annex
+# branch can bring back a remote.log line that the 2025-11 cleanup forgot. On 2026-12-08
+# tpl-MNIColin27 got back a 2022 remote named s3 with public=yes, dead since the cleanup;
+# `git annex enableremote s3` chose it all the same, removed the changed files from S3, and every
+# upload failed ("The bucket does not allow ACLs").
+live_s3_remotes() {
+    # A missing log is empty (under set -e, a failed git show would end the group early)
+    { { git show git-annex:trust.log 2> /dev/null || true; } | sed 's/^/trust /'
+      { git show git-annex:remote.log 2> /dev/null || true; } | sed 's/^/remote /'
+    } | awk '
+        function stamp(   i, t) {
+            for (i = 3; i <= NF; i++) if ($i ~ /^timestamp=/) {
+                t = substr($i, 11); sub(/s$/, "", t); return t + 0
+            }
+            return 0
+        }
+        $1 == "trust" {
+            t = stamp(); if (!($2 in tt) || t >= tt[$2]) { tt[$2] = t; level[$2] = $3 }
+        }
+        $1 == "remote" {
+            t = stamp(); if (!($2 in rt) || t >= rt[$2]) { rt[$2] = t; line[$2] = $0 }
+        }
+        END {
+            for (u in line) {
+                if (level[u] == "X") continue
+                n = split(line[u], f, " "); name = ""; type = ""; pub = "-"
+                for (i = 3; i <= n; i++) {
+                    if (f[i] ~ /^name=/) name = substr(f[i], 6)
+                    else if (f[i] ~ /^type=/) type = substr(f[i], 6)
+                    else if (f[i] ~ /^public=/) pub = substr(f[i], 8)
+                }
+                if (name == "s3" && type == "S3") print u, pub
+            }
+        }'
+}
+
 # Record that nothing (the empty tree) is exported to s3, by adding to export.log a newer record
 # for each repository in the given records. git-annex then exports to s3 as if for the first time.
 reset_s3_export_records() {
@@ -258,7 +296,33 @@ EXPORT_TREE=$(export_tree "${SHA}" < "${RENAME_ROWS}")
 echo "$(wc -l < "${RENAME_ROWS}") old path(s) recorded; export tree ${EXPORT_TREE}"
 
 echo "Retrieving annexed content ..."
-git annex enableremote s3
+# Enable the S3 remote by UUID: with several remotes named s3, `enableremote s3` may pick any of
+# them, dead ones included (git-annex 8.20210803)
+mapfile -t s3_remotes < <(live_s3_remotes)
+private=()
+shown=none
+for r in "${s3_remotes[@]}"; do
+    [[ "${r#* }" == yes ]] || private+=("${r%% *}")
+    [[ "${r#* }" == - ]] && r=${r%% *} || r="${r%% *} (public=${r#* })"
+    [[ "${shown}" == none ]] && shown=${r} || shown="${shown}, ${r}"
+done
+if (( ${#private[@]} != 1 )); then
+    echo "Expected one live special remote named s3 without public=yes (the bucket refuses ACLs);" \
+        "found: ${shown}. Rename the others (git annex renameremote UUID NAME)" \
+        "and mark them dead (git annex dead UUID)." >&2
+    exit 1
+fi
+S3_UUID=${private[0]}
+if (( ${#s3_remotes[@]} > 1 )); then
+    echo "::warning::Several live special remotes are named s3 (${shown}); using" \
+        "${S3_UUID}, the one without public=yes. Rename the others (git annex renameremote" \
+        "UUID NAME) and mark them dead (git annex dead UUID)."
+fi
+git annex enableremote "${S3_UUID}"
+if [[ "$(git config remote.s3.annex-uuid)" != "${S3_UUID}" ]]; then
+    echo "The git remote s3 is not ${S3_UUID} after enableremote" >&2
+    exit 1
+fi
 git annex get --branch "${EXPORT_TREE}"
 
 echo "Pushing to g-Node/GIN ..."
@@ -266,7 +330,6 @@ git annex copy --to gin-src --not --in gin-src .
 git push gin-src "${BRANCH}"
 
 echo "Exporting to S3 bucket ..."
-S3_UUID=$(git config remote.s3.annex-uuid)
 
 # git-annex first removes or replaces the files of the tree recorded as exported that changed,
 # and refuses to touch one whose key has no S3 version ID. Several recorded trees (left by a run

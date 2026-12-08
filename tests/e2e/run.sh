@@ -240,13 +240,56 @@ tpl-Test/tpl-Test_res-1_desc-brain_mask.nii.gz	n/a
 EOF
 )"
 
+# GIN's git-annex branch brings back remotes named s3, as on tpl-MNIColin27 (2026-12-08): a dead
+# one, and a live one with public=yes (AWS refuses its ACLs; moto accepts them, so the checks
+# look at which remote exported)
+box << 'EOF'
+cd /mirrors/gin/templateflow/tpl-Test
+remote=$(git show git-annex:remote.log)
+good=$(awk '/ name=s3 / { print $1 }' <<< "${remote}")
+ts=$(date +%s)
+{ printf '%s\n' "${remote}"
+  for u in 00000000-0000-4000-8000-00000000dead 00000000-0000-4000-8000-0000000000ac; do
+      grep "^${good} " <<< "${remote}" | sed "s/^${good} /${u} /; s/ timestamp=[0-9.]*s$/ public=yes timestamp=${ts}s/"
+  done
+} > /tmp/remote.log
+{ git show git-annex:trust.log 2> /dev/null || true
+  echo "00000000-0000-4000-8000-00000000dead X timestamp=${ts}s"
+} > /tmp/trust.log
+export GIT_INDEX_FILE=/tmp/annex.index
+git read-tree git-annex
+git update-index --add --cacheinfo "100644,$(git hash-object -w /tmp/remote.log),remote.log"
+git update-index --add --cacheinfo "100644,$(git hash-object -w /tmp/trust.log),trust.log"
+git update-ref refs/heads/git-annex "$(git commit-tree "$(git write-tree)" -p git-annex -m 'old remotes')"
+EOF
+content mask2
+change "a new mask" << 'EOF'
+cp /src/mask2 tpl-Test_res-2_desc-brain_mask.nii.gz
+EOF
+act 9-stale-remotes
+check "succeeds" test "${rc}" -eq 0
+check "warns" logged 9-stale-remotes "Several live special remotes are named s3"
+check "exports the new mask" serves tpl-Test_res-2_desc-brain_mask.nii.gz mask2
+check "exports with the remote without public=yes" eval '! hgit --git-dir="${W}/mirrors/github/${TPL}.git" show git-annex:export.log | grep -q -e 00000000dead -e 0000000000ac'
+
+content xfm3
+change "the s3 remote is marked dead" << 'EOF'
+git annex dead "$(git config remote.s3.annex-uuid)" > /dev/null
+cp /src/xfm3 tpl-Test_from-Third_xfm.h5
+EOF
+before=$(pointer)
+act 10-only-public
+check "fails" test "${rc}" -ne 0
+check "says why" logged 10-only-public "Expected one live special remote named s3 without public=yes"
+check "changes nothing" eval 'absent tpl-Test_from-Third_xfm.h5 && serves tpl-Test_res-2_desc-brain_mask.nii.gz mask2 && [[ "$(pointer)" == "${before}" ]]'
+
 change "an invalid table" << 'EOF'
 printf 'template_description.json\tn/a\ngone.nii.gz\tnowhere.nii.gz\n../up\tpurge\n' >> .renames.tsv
 EOF
 before=$(pointer)
-act 9-invalid-table
+act 11-invalid-table
 check "fails" test "${rc}" -ne 0
-check "lists every problem" eval 'logged 9-invalid-table "is still in the template" && logged 9-invalid-table "is not a file of the template" && logged 9-invalid-table "invalid old_path"'
+check "lists every problem" eval 'logged 11-invalid-table "is still in the template" && logged 11-invalid-table "is not a file of the template" && logged 11-invalid-table "invalid old_path"'
 check "changes nothing" eval 'serves tpl-Test_res-1_T1w.nii.gz t1w && [[ "$(pointer)" == "${before}" ]]'
 
 echo
