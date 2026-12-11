@@ -133,6 +133,7 @@ change() {
 
 # Run the action on the tip of GitHub's master; its exit code goes to $rc
 act() {
+    local start=${SECONDS}
     mkdir -p "${W}/runs/$1"
     rc=0
     docker run --rm --network "${NET}" -v "${HERE}:/harness:ro" -v "${W}/mirrors:/mirrors" \
@@ -143,7 +144,7 @@ act() {
         -e SECRET_KEY=dummy -e AWS_ACCESS_KEY_ID=test -e AWS_SECRET_ACCESS_KEY=test \
         -e AWS_ENDPOINT_URL=http://s3:5000 -e S3_BASE_URL=http://s3:5000/templateflow \
         "${IMG}" Harness harness@example.invalid > "${W}/runs/$1.log" 2>&1 || rc=$?
-    echo "== $1 (exit ${rc}; log: ${W}/runs/$1.log)"
+    echo "== $1 (exit ${rc}, $((SECONDS - start)) s; log: ${W}/runs/$1.log)"
 }
 
 # Fixture -----------------------------------------------------------------------------------
@@ -305,6 +306,7 @@ check "succeeds" test "${rc}" -eq 0
 check "serves the new files" eval 'serves tpl-Test_desc-n01_mask.nii.gz new01 && serves tpl-Test_desc-n20_mask.nii.gz new20'
 check "serves the changed files (the old T1w name too)" eval 'serves template_description.json desc2 && serves tpl-Test_res-2_T1w.nii.gz t1w2 && serves tpl-Test_res-1_T1w.nii.gz t1w2'
 check "removes the changed files after uploading the new ones" removed_last '^tpl-Test_desc-n[0-9]+_mask' "${changed[@]}"
+check "deletes nothing at the new paths (AWS would add delete markers)" eval '! logged 9-changed-files "Re-uploading to S3: tpl-Test_desc-n"'
 for p in "${changed[@]}"; do echo "        ${p} was missing from S3 for $(missing_for "${p}") s"; done
 
 # GIN's git-annex branch brings back remotes named s3, as on tpl-MNIColin27 (2026-12-08): a dead

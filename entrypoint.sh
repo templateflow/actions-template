@@ -59,9 +59,9 @@ key_md5_size() {
     fi
 }
 
-# Headers of the S3 object at a path of the export tree ($1). A 4xx (no such object) fails at
-# once; no answer, 429 and 5xx are retried (four attempts, 2, 4 and 8 s apart), so that one
-# network error is not taken for a missing or stale object. curl writes the status even when
+# Headers of the S3 object at a path of the export tree ($1). A 4xx (no such object) returns 1
+# at once; no answer, 429 and 5xx are retried (four attempts, 2, 4 and 8 s apart), then return 2,
+# so that one network error is not taken for a missing or stale object. curl writes the status even when
 # the transfer then fails (e.g. a timeout after "200" but before the ETag), so a failed curl
 # counts as no answer, whatever the status says.
 s3_head() {
@@ -80,12 +80,14 @@ s3_head() {
         (( try < 4 )) && sleep $(( 2 ** try ))
     done
     echo "No answer from S3 for ${1} (HTTP ${code:-000}) after 4 attempts" >&2
-    return 1
+    return 2
 }
 
-# Delete the S3 objects at paths of the export tree ($@), up to 1000 in one request
+# Delete the S3 objects at paths of the export tree ($@), up to 1000 in one request (written to a
+# file: 1000 paths can exceed the length of one command-line argument)
 s3_delete() {
-    local batch json p out
+    local batch json p out request
+    request="$(git rev-parse --absolute-git-dir)/s3-delete.json"
     while (( $# )); do
         batch=("${@:1:1000}")
         shift "${#batch[@]}"
@@ -94,17 +96,21 @@ s3_delete() {
             p=${p//\\/\\\\}
             json+="{\"Key\": \"${TPL}/${p//\"/\\\"}\"},"
         done
+        printf '{"Objects": [%s], "Quiet": true}\n' "${json%,}" > "${request}"
         out=$(aws s3api delete-objects --region us-east-1 --bucket templateflow --output json \
-            --delete "{\"Objects\": [${json%,}], \"Quiet\": true}") || return 1
+            --delete "file://${request}") || return 1
         [[ "${out}" != *'"Errors"'* ]] || { echo "S3 did not delete every object: ${out}" >&2; return 1; }
     done
+    rm -f "${request}"
 }
 
-# Whether the S3 object at a path of the export tree ($1) holds the content of its key ($2).
-# Multipart uploads have no MD5 ETag, so those are compared by size.
+# Whether the S3 object at a path of the export tree ($1) holds the content of its key ($2):
+# 0 if it does, 1 if not, 2 if there is no object, 3 if S3 did not answer. Multipart uploads have
+# no MD5 ETag, so those are compared by size.
 s3_matches() {
-    local hdr etag md5 size
-    hdr=$(s3_head "$1") || return 1
+    local hdr etag md5 size rc=0
+    hdr=$(s3_head "$1") || rc=$?
+    (( rc == 0 )) || return $(( rc + 1 ))
     read -r md5 size <<< "$(key_md5_size "$2")" || return 1
     etag=$(sed -n 's/^etag: "\(.*\)"$/\1/Ip' <<< "${hdr}")
     if [[ "${etag}" == *-* ]]; then
@@ -453,8 +459,14 @@ fi
 # git-annex takes any object already at an export path as current, whatever its content
 # (e.g. when export records were lost), and logs no version ID for it. Delete such objects
 # and mark their keys absent from S3, so that the export uploads them and logs version IDs.
+# Keys at paths with no object (new files) are marked absent too (git-annex skips a path that
+# it records as exported, even if the object is gone). Both in batches: one AWS CLI call per
+# path took ten minutes for the 949 paths of tpl-NMT31Sym's migration (2026-12-10).
 mapfile -d '' entries < <(tree_keys "${EXPORT_TREE}")
 kept=()
+stale=()
+absent=()
+missing=0
 for e in "${entries[@]}"; do
     f=${e%$'\t'*}; key=${e##*$'\t'}
     if [[ -n "${old_entries[${f}]:-}" ]]; then
@@ -465,11 +477,22 @@ for e in "${entries[@]}"; do
             continue
         fi
     fi
-    s3_matches "${f}" "${key}" && has_version_id "${key}" && continue
-    echo "Re-uploading to S3: ${f}"
-    aws s3api delete-object --region us-east-1 --bucket templateflow --key "${TPL}/${f}" > /dev/null
-    git annex setpresentkey "${key}" "${S3_UUID}" 0
+    rc=0
+    s3_matches "${f}" "${key}" || rc=$?
+    (( rc == 0 )) && has_version_id "${key}" && continue
+    absent+=("${key}")
+    if (( rc == 2 )); then
+        missing=$((missing + 1))
+    else
+        echo "Re-uploading to S3: ${f}"
+        stale+=("${f}")
+    fi
 done
+echo "${missing} path(s) of the export tree have no S3 object yet; ${#stale[@]} stale object(s) to delete"
+if (( ${#absent[@]} )); then
+    printf "%s ${S3_UUID} 0\n" "${absent[@]}" | git annex setpresentkey --batch > /dev/null
+fi
+(( ${#stale[@]} == 0 )) || s3_delete "${stale[@]}"
 
 staging_tree=${EXPORT_TREE}
 if (( ${#kept[@]} )); then
