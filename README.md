@@ -25,6 +25,10 @@ The action exports the template's tree plus these old paths, copies the rows int
 superdataset's `renames.tsv` (with `tpl-X/` prefixes), and fails before exporting anything if
 the table is invalid or a file left the template without a row.
 
+Files changed in place (a new README.md, CHANGES or `template_description.json`) keep their old
+content on S3 while the new files are uploaded, and are replaced at the end, so they are missing
+for seconds rather than for the whole upload.
+
 ## Inputs
 
 The action reads its inputs from the environment and stops early if a required one is missing:
@@ -59,5 +63,6 @@ jobs:
 
 `tests/e2e/run.sh [WORKDIR]` runs the action offline, with docker: GitHub and GIN are local
 repositories, and S3 is a [moto](https://github.com/getmoto/moto) server with a versioned bucket.
-It covers exports, renames, deletions (unrecorded, kept and purged), restoring purged paths, and
-invalid tables. CI runs it on every pull request.
+It covers exports, renames, deletions (unrecorded, kept and purged), restoring purged paths, files
+changed in place (which keep their old content until the new files are uploaded), and invalid
+tables. CI runs it on every pull request.

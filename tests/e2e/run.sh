@@ -54,6 +54,49 @@ etag() {
 serves() { [[ "$(etag "$1")" == "$(md5 "$2")" ]]; }
 absent() { [[ "$(etag "$1")" == missing ]]; }
 logged() { grep -q -- "$2" "${W}/runs/$1.log"; }
+# S3's version history under the template: "<time>\t<put|delete>\t<path>" lines, oldest first
+s3_history() {
+    box << 'EOF' | LC_ALL=C sort
+for kind in Versions:put DeleteMarkers:delete; do
+    aws s3api list-object-versions --bucket templateflow --prefix tpl-Test/ \
+        --query "${kind%%:*}[].[LastModified,Key]" --output text |
+        awk -F'\t' -v k="${kind#*:}" 'NF == 2 { sub(/^tpl-Test\//, "", $2); print $1 "\t" k "\t" $2 }'
+done
+EOF
+}
+# HEAD paths ($@) on S3 until poll_stop, as "<epoch seconds> <path> <HTTP status>" lines
+poll_start() {
+    rm -f "${W}/runs/poll" "${W}/runs/poll.stop"
+    while [[ ! -e "${W}/runs/poll.stop" ]]; do
+        for p in "$@"; do
+            printf '%s %s %s\n' "$(date +%s.%N)" "${p}" \
+                "$(curl -s -o /dev/null -I -w '%{http_code}' "http://127.0.0.1:${S3_PORT}/templateflow/${TPL}/${p}")"
+        done
+    done >> "${W}/runs/poll" &
+    poller=$!
+}
+poll_stop() { touch "${W}/runs/poll.stop"; wait "${poller}"; }
+# Seconds path $1 was missing in the poll: from its first failed HEAD to the next success
+missing_for() {
+    awk -v p="$1" '$2 == p && $3 != 200 && !s { s = $1 }
+        $2 == p && $3 == 200 && s { printf "%.1f", $1 - s; done = 1; exit }
+        END { if (!s) print "0 (never seen missing)"; else if (!done) print "? (still missing)" }' "${W}/runs/poll"
+}
+# When path $2 was first removed in history file $1, and when it was uploaded next
+removal() {
+    awk -F'\t' -v p="$2" '$3 == p && $2 == "delete" && !d { d = $1 }
+        $3 == p && $2 == "put" && d { print d, $1; exit }' "$1"
+}
+# Whether each changed path ($2 ...) was removed after the last upload of the new files (whose
+# names match $1) in the history of the last run
+removed_last() {
+    local last p d
+    last=$(awk -F'\t' -v re="$1" '$2 == "put" && $3 ~ re { t = $1 } END { print t }' "${history}")
+    for p in "${@:2}"; do
+        read -r d _ <<< "$(removal "${history}" "${p}")"
+        [[ -n "${d}" && -n "${last}" && ! "${d}" < "${last}" ]] || return 1
+    done
+}
 check() {
     if "${@:2}"; then
         echo "  ok    $1"
@@ -240,6 +283,30 @@ tpl-Test/tpl-Test_res-1_desc-brain_mask.nii.gz	n/a
 EOF
 )"
 
+# A migration: new files, and files changed in place (as CHANGES, README.md and the template
+# description), which must keep their old content on S3 until the new files are uploaded
+for i in $(seq -w 1 20); do content "new${i}"; done
+content t1w2
+printf '{"Name": "Test", "Version": 2}\n' > "${W}/src/desc2"
+change "twenty new files, the description and the T1w changed in place" << 'EOF'
+for i in $(seq -w 1 20); do cp "/src/new${i}" "tpl-Test_desc-n${i}_mask.nii.gz"; done
+cp /src/desc2 template_description.json
+git annex unlock tpl-Test_res-2_T1w.nii.gz
+cp /src/t1w2 tpl-Test_res-2_T1w.nii.gz
+EOF
+s3_history > "${W}/runs/history-before"
+poll_start template_description.json tpl-Test_res-2_T1w.nii.gz tpl-Test_res-1_T1w.nii.gz
+act 9-changed-files
+poll_stop
+history="${W}/runs/9-changed-files.history"
+s3_history | LC_ALL=C comm -13 "${W}/runs/history-before" - > "${history}"
+changed=(template_description.json tpl-Test_res-2_T1w.nii.gz tpl-Test_res-1_T1w.nii.gz)
+check "succeeds" test "${rc}" -eq 0
+check "serves the new files" eval 'serves tpl-Test_desc-n01_mask.nii.gz new01 && serves tpl-Test_desc-n20_mask.nii.gz new20'
+check "serves the changed files (the old T1w name too)" eval 'serves template_description.json desc2 && serves tpl-Test_res-2_T1w.nii.gz t1w2 && serves tpl-Test_res-1_T1w.nii.gz t1w2'
+check "removes the changed files after uploading the new ones" removed_last '^tpl-Test_desc-n[0-9]+_mask' "${changed[@]}"
+for p in "${changed[@]}"; do echo "        ${p} was missing from S3 for $(missing_for "${p}") s"; done
+
 # GIN's git-annex branch brings back remotes named s3, as on tpl-MNIColin27 (2026-12-08): a dead
 # one, and a live one with public=yes (AWS refuses its ACLs; moto accepts them, so the checks
 # look at which remote exported)
@@ -266,9 +333,9 @@ content mask2
 change "a new mask" << 'EOF'
 cp /src/mask2 tpl-Test_res-2_desc-brain_mask.nii.gz
 EOF
-act 9-stale-remotes
+act 10-stale-remotes
 check "succeeds" test "${rc}" -eq 0
-check "warns" logged 9-stale-remotes "Several live special remotes are named s3"
+check "warns" logged 10-stale-remotes "Several live special remotes are named s3"
 check "exports the new mask" serves tpl-Test_res-2_desc-brain_mask.nii.gz mask2
 check "exports with the remote without public=yes" eval '! hgit --git-dir="${W}/mirrors/github/${TPL}.git" show git-annex:export.log | grep -q -e 00000000dead -e 0000000000ac'
 
@@ -278,19 +345,19 @@ git annex dead "$(git config remote.s3.annex-uuid)" > /dev/null
 cp /src/xfm3 tpl-Test_from-Third_xfm.h5
 EOF
 before=$(pointer)
-act 10-only-public
+act 11-only-public
 check "fails" test "${rc}" -ne 0
-check "says why" logged 10-only-public "Expected one live special remote named s3 without public=yes"
+check "says why" logged 11-only-public "Expected one live special remote named s3 without public=yes"
 check "changes nothing" eval 'absent tpl-Test_from-Third_xfm.h5 && serves tpl-Test_res-2_desc-brain_mask.nii.gz mask2 && [[ "$(pointer)" == "${before}" ]]'
 
 change "an invalid table" << 'EOF'
 printf 'template_description.json\tn/a\ngone.nii.gz\tnowhere.nii.gz\n../up\tpurge\n' >> .renames.tsv
 EOF
 before=$(pointer)
-act 11-invalid-table
+act 12-invalid-table
 check "fails" test "${rc}" -ne 0
-check "lists every problem" eval 'logged 11-invalid-table "is still in the template" && logged 11-invalid-table "is not a file of the template" && logged 11-invalid-table "invalid old_path"'
-check "changes nothing" eval 'serves tpl-Test_res-1_T1w.nii.gz t1w && [[ "$(pointer)" == "${before}" ]]'
+check "lists every problem" eval 'logged 12-invalid-table "is still in the template" && logged 12-invalid-table "is not a file of the template" && logged 12-invalid-table "invalid old_path"'
+check "changes nothing" eval 'serves tpl-Test_res-1_T1w.nii.gz t1w2 && [[ "$(pointer)" == "${before}" ]]'
 
 echo
 echo "${failures} failed check(s)"

@@ -83,6 +83,23 @@ s3_head() {
     return 1
 }
 
+# Delete the S3 objects at paths of the export tree ($@), up to 1000 in one request
+s3_delete() {
+    local batch json p out
+    while (( $# )); do
+        batch=("${@:1:1000}")
+        shift "${#batch[@]}"
+        json=""
+        for p in "${batch[@]}"; do
+            p=${p//\\/\\\\}
+            json+="{\"Key\": \"${TPL}/${p//\"/\\\"}\"},"
+        done
+        out=$(aws s3api delete-objects --region us-east-1 --bucket templateflow --output json \
+            --delete "{\"Objects\": [${json%,}], \"Quiet\": true}") || return 1
+        [[ "${out}" != *'"Errors"'* ]] || { echo "S3 did not delete every object: ${out}" >&2; return 1; }
+    done
+}
+
 # Whether the S3 object at a path of the export tree ($1) holds the content of its key ($2).
 # Multipart uploads have no MD5 ETag, so those are compared by size.
 s3_matches() {
@@ -417,18 +434,65 @@ if (( reset )); then
     done
 fi
 
+# A file changed in place is missing from S3 from the removal of its old content until the
+# upload of the new: with one export, until its turn among all the new files (tpl-NMT31Sym,
+# 2026-12-10: CHANGES, LICENSE and README.md for ten minutes). So the export runs twice when the
+# template changed files that S3 serves: the first export (of the "staging tree") uploads the new
+# files while the changed ones keep their old content, the second only replaces the changed ones.
+# A changed file keeps its old content only if S3 holds it with a version ID (git-annex refuses
+# to replace it otherwise); if not, it is replaced in the first export, as with one export.
+declare -A old_entries=()
+if (( ${#old_trees[@]} == 1 )) && git cat-file -e "${old_trees[0]}^{tree}" 2> /dev/null; then
+    while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
+        read -r mode new_mode sha _ <<< "${meta#:}"
+        [[ "${mode}" == 160000 || "${new_mode}" == 160000 ]] && continue
+        old_entries["${f}"]="${mode} ${sha}"
+    done < <(git diff-tree -r -z --no-renames --diff-filter=MT "${old_trees[0]}" "${EXPORT_TREE}")
+fi
+
 # git-annex takes any object already at an export path as current, whatever its content
 # (e.g. when export records were lost), and logs no version ID for it. Delete such objects
 # and mark their keys absent from S3, so that the export uploads them and logs version IDs.
 mapfile -d '' entries < <(tree_keys "${EXPORT_TREE}")
+kept=()
 for e in "${entries[@]}"; do
     f=${e%$'\t'*}; key=${e##*$'\t'}
+    if [[ -n "${old_entries[${f}]:-}" ]]; then
+        read -r mode sha <<< "${old_entries[${f}]}"
+        old_key=$(blob_key "${mode}" "${sha}")
+        if s3_matches "${f}" "${old_key}" && has_version_id "${old_key}"; then
+            kept+=("${mode},${sha},${f}")
+            continue
+        fi
+    fi
     s3_matches "${f}" "${key}" && has_version_id "${key}" && continue
     echo "Re-uploading to S3: ${f}"
     aws s3api delete-object --region us-east-1 --bucket templateflow --key "${TPL}/${f}" > /dev/null
     git annex setpresentkey "${key}" "${S3_UUID}" 0
 done
-git annex export "${EXPORT_TREE}" --to s3 && exported=1 || exported=0
+
+staging_tree=${EXPORT_TREE}
+if (( ${#kept[@]} )); then
+    idx="$(git rev-parse --absolute-git-dir)/staging-tree.index"
+    GIT_INDEX_FILE="${idx}" git read-tree "${EXPORT_TREE}"
+    for k in "${kept[@]}"; do
+        GIT_INDEX_FILE="${idx}" git update-index --cacheinfo "${k}"
+    done
+    staging_tree=$(GIT_INDEX_FILE="${idx}" git write-tree)
+    rm -f "${idx}"
+    echo "Exporting the new files first; ${#kept[@]} changed file(s) keep their old content on S3 until then: ${kept[*]##*,}"
+fi
+exported=0
+if git annex export "${staging_tree}" --to s3; then
+    if [[ "${staging_tree}" == "${EXPORT_TREE}" ]]; then
+        exported=1
+    else
+        # git-annex removes one path per old key, and takes the object at any other path with that
+        # key (a renamed file and its old name) for the new content: remove them all first
+        echo "Replacing the ${#kept[@]} changed file(s) ..."
+        s3_delete "${kept[@]##*,}" && git annex export "${EXPORT_TREE}" --to s3 && exported=1
+    fi
+fi
 
 # Publish the export and location records (also after a partial export),
 # or clones won't know what S3 and GIN hold
