@@ -61,12 +61,17 @@ key_md5_size() {
 
 # Headers of the S3 object at a path of the export tree ($1). A 4xx (no such object) fails at
 # once; no answer, 429 and 5xx are retried (four attempts, 2, 4 and 8 s apart), so that one
-# network error is not taken for a missing or stale object.
+# network error is not taken for a missing or stale object. curl writes the status even when
+# the transfer then fails (e.g. a timeout after "200" but before the ETag), so a failed curl
+# counts as no answer, whatever the status says.
 s3_head() {
-    local out code try
+    local out code try rc
     for try in 1 2 3 4; do
-        out=$(curl -sI --max-time 60 -w '\n%{http_code}' "${S3_URL}/${1//+/%2B}" | tr -d '\r') || true
+        rc=0
+        out=$(curl -sI --max-time 60 -w '\n%{http_code}' "${S3_URL}/${1//+/%2B}") || rc=$?
+        out=${out//$'\r'/}
         code=${out##*$'\n'}
+        (( rc == 0 )) || code=000
         case "${code:-000}" in
             2??) printf '%s\n' "${out%$'\n'*}"; return 0 ;;
             000 | 429 | 5??) ;;
