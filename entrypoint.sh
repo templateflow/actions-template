@@ -59,11 +59,35 @@ key_md5_size() {
     fi
 }
 
+# Headers of the S3 object at a path of the export tree ($1). A 4xx (no such object) fails at
+# once; no answer, 429 and 5xx are retried (four attempts, 2, 4 and 8 s apart), so that one
+# network error is not taken for a missing or stale object. curl writes the status even when
+# the transfer then fails (e.g. a timeout after "200" but before the ETag), so a failed curl
+# counts as no answer, whatever the status says.
+s3_head() {
+    local out code try rc
+    for try in 1 2 3 4; do
+        rc=0
+        out=$(curl -sI --max-time 60 -w '\n%{http_code}' "${S3_URL}/${1//+/%2B}") || rc=$?
+        out=${out//$'\r'/}
+        code=${out##*$'\n'}
+        (( rc == 0 )) || code=000
+        case "${code:-000}" in
+            2??) printf '%s\n' "${out%$'\n'*}"; return 0 ;;
+            000 | 429 | 5??) ;;
+            *) return 1 ;;
+        esac
+        (( try < 4 )) && sleep $(( 2 ** try ))
+    done
+    echo "No answer from S3 for ${1} (HTTP ${code:-000}) after 4 attempts" >&2
+    return 1
+}
+
 # Whether the S3 object at a path of the export tree ($1) holds the content of its key ($2).
 # Multipart uploads have no MD5 ETag, so those are compared by size.
 s3_matches() {
     local hdr etag md5 size
-    hdr=$(curl -sfI "${S3_URL}/${1//+/%2B}" | tr -d '\r') || return 1
+    hdr=$(s3_head "$1") || return 1
     read -r md5 size <<< "$(key_md5_size "$2")" || return 1
     etag=$(sed -n 's/^etag: "\(.*\)"$/\1/Ip' <<< "${hdr}")
     if [[ "${etag}" == *-* ]]; then
@@ -386,7 +410,7 @@ if (( reset )); then
             has_version_id "${key}" || git annex setpresentkey "${key}" "${S3_UUID}" 0
             [[ -n "${removed[${f}]:-}" ]] && continue
             removed["${f}"]=1
-            curl -sfI "${S3_URL}/${f//+/%2B}" > /dev/null || continue
+            s3_head "${f}" > /dev/null || continue
             echo "Removing from S3: ${f}"
             aws s3api delete-object --region us-east-1 --bucket templateflow --key "${TPL}/${f}" > /dev/null
         done < <(git diff-tree -r -z --no-renames --diff-filter=D "${t}" "${EXPORT_TREE}")
