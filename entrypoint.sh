@@ -299,6 +299,22 @@ live_s3_remotes() {
         }'
 }
 
+# The value of field $2 (such as fileprefix) in the newest remote.log line of UUID $1, or nothing
+# when that line does not set it: the configuration git-annex uses for the remote
+remote_field() {
+    { git show git-annex:remote.log 2> /dev/null || true; } | awk -v u="$1" -v k="$2=" '
+        $1 != u { next }
+        {
+            t = 0; v = ""
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^timestamp=/) { t = substr($i, 11); sub(/s$/, "", t); t += 0 }
+                else if (index($i, k) == 1) v = substr($i, length(k) + 1)
+            }
+            if (!seen || t >= best) { seen = 1; best = t; value = v }
+        }
+        END { print value }'
+}
+
 # Record that nothing (the empty tree) is exported to s3, by adding to export.log a newer record
 # for each repository in the given records. git-annex then exports to s3 as if for the first time.
 reset_s3_export_records() {
@@ -364,6 +380,18 @@ if (( ${#s3_remotes[@]} > 1 )); then
     echo "::warning::Several live special remotes are named s3 (${shown}); using" \
         "${S3_UUID}, the one without public=yes. Rename the others (git annex renameremote" \
         "UUID NAME) and mark them dead (git annex dead UUID)."
+fi
+# git-annex exports under the remote's fileprefix, but this script checks and deletes the objects
+# under ${TPL}/. A remote with another template's prefix writes into that template's folder, as
+# tpl-onavg once did into tpl-MNI152NLin2009bAsym/ (templateflow/templateflow#186). These two
+# still share one remote UUID, with a prefix each, so a remote.log line merged from one into the
+# other brings the wrong prefix back.
+s3_prefix=$(remote_field "${S3_UUID}" fileprefix)
+if [[ "${s3_prefix}" != "${TPL}/" ]]; then
+    echo "The S3 remote ${S3_UUID} has fileprefix=${s3_prefix:-(unset)}, not ${TPL}/." \
+        "If it is this template's remote, run git annex enableremote ${S3_UUID}" \
+        "fileprefix=${TPL}/ and push the git-annex branch to GitHub and GIN." >&2
+    exit 1
 fi
 git annex enableremote "${S3_UUID}"
 if [[ "$(git config remote.s3.annex-uuid)" != "${S3_UUID}" ]]; then

@@ -64,6 +64,13 @@ for kind in Versions:put DeleteMarkers:delete; do
 done
 EOF
 }
+# How many object versions and delete markers S3 holds under another template's prefix
+other_versions() {
+    box << 'EOF'
+aws s3api list-object-versions --bucket templateflow --prefix tpl-Other/ --output text \
+    --query 'sum([length(Versions || `[]`), length(DeleteMarkers || `[]`)])'
+EOF
+}
 # HEAD paths ($@) on S3 until poll_stop, as "<epoch seconds> <path> <HTTP status>" lines
 poll_start() {
     rm -f "${W}/runs/poll" "${W}/runs/poll.stop"
@@ -360,6 +367,41 @@ act 12-invalid-table
 check "fails" test "${rc}" -ne 0
 check "lists every problem" eval 'logged 12-invalid-table "is still in the template" && logged 12-invalid-table "is not a file of the template" && logged 12-invalid-table "invalid old_path"'
 check "changes nothing" eval 'serves tpl-Test_res-1_T1w.nii.gz t1w2 && [[ "$(pointer)" == "${before}" ]]'
+
+# A remote.log line merged from another template that shares the remote's UUID (as
+# tpl-MNI152NLin2009bAsym and tpl-onavg do) gives it that template's prefix
+box << 'EOF2'
+cd /mirrors/gin/templateflow/tpl-Test
+remote=$(git show git-annex:remote.log)
+good=$(awk '/ fileprefix=tpl-Test\// && / name=s3 / && !/ public=/ { print $1 }' <<< "${remote}" | head -n 1)
+{ printf '%s\n' "${remote}"
+  grep "^${good} " <<< "${remote}" | tail -n 1 | sed "s| fileprefix=tpl-Test/ | fileprefix=tpl-Other/ |; s/ timestamp=[0-9.]*s$/ timestamp=$(date +%s)s/"
+} > /tmp/remote.log
+export GIT_INDEX_FILE=/tmp/annex.index
+git read-tree git-annex
+git update-index --add --cacheinfo "100644,$(git hash-object -w /tmp/remote.log),remote.log"
+git update-ref refs/heads/git-annex "$(git commit-tree "$(git write-tree)" -p git-annex -m 'merged from another template')"
+EOF2
+change "the s3 remote is back, and the table is valid again" << 'EOF2'
+git annex semitrust "$(git config remote.s3.annex-uuid)" > /dev/null
+git show HEAD~1:.renames.tsv > .renames.tsv
+EOF2
+before=$(pointer)
+act 13-other-prefix
+check "fails" test "${rc}" -ne 0
+check "says why" logged 13-other-prefix "has fileprefix=tpl-Other/, not tpl-Test/"
+check "changes nothing" eval 'absent tpl-Test_from-Third_xfm.h5 && [[ "$(pointer)" == "${before}" ]]'
+check "writes nothing under tpl-Other/" test "$(other_versions)" = 0
+
+# The fix the action suggests
+change "the s3 remote gets its prefix back" << 'EOF2'
+git annex enableremote "$(git config remote.s3.annex-uuid)" fileprefix=tpl-Test/ > /dev/null
+echo restored > restored.txt
+EOF2
+act 14-prefix-restored
+check "succeeds" test "${rc}" -eq 0
+check "exports what the failed run left" serves tpl-Test_from-Third_xfm.h5 xfm3
+check "updates the superdataset" test "$(pointer)" = "$(gh_tip)"
 
 echo
 echo "${failures} failed check(s)"
