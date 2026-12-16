@@ -29,6 +29,15 @@ Files changed in place (a new README.md, CHANGES or `template_description.json`)
 content on S3 while the new files are uploaded, and are replaced at the end, so they are missing
 for seconds rather than for the whole upload.
 
+## New templates
+
+The intake ([templateflow/actions-intake](https://github.com/templateflow/actions-intake))
+creates a new template's repositories on GitHub and GIN and pushes it, which runs this action.
+A template that is not in the superdataset yet and has no remote named `s3` is new: the action
+creates its S3 remote, exports it, and skips the superdataset, with a notice. The intake then
+opens the pull request that adds the template to the superdataset. A template without a
+repository on GIN stops the action ("No GIN repo") before anything is written.
+
 ## Inputs
 
 The action reads its inputs from the environment and stops early if a required one is missing:
@@ -45,11 +54,13 @@ name: Sync with G-Node, update Superdataset and export to S3
 on:
   push:
     branches: [ master, main ]
+    paths-ignore: [ '.github/**' ]
   workflow_dispatch:
 
 jobs:
   update_superdataset:
-    runs-on: ubuntu-latest
+    if: github.repository_owner == 'templateflow'
+    runs-on: ubuntu-26.04
     steps:
       - name: "Sync with GIN, update TemplateFlow's superdataset and export to S3"
         uses: templateflow/actions-template@main
@@ -64,5 +75,5 @@ jobs:
 `tests/e2e/run.sh [WORKDIR]` runs the action offline, with docker: GitHub and GIN are local
 repositories, and S3 is a [moto](https://github.com/getmoto/moto) server with a versioned bucket.
 It covers exports, renames, deletions (unrecorded, kept and purged), restoring purged paths, files
-changed in place (which keep their old content until the new files are uploaded), and invalid
-tables. CI runs it on every pull request.
+changed in place (which keep their old content until the new files are uploaded), invalid
+tables, new templates, and templates without a GIN repository. CI runs it on every pull request.
