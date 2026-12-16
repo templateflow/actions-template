@@ -15,8 +15,10 @@ mkdir -p "${W}"
 W=$(cd "${W}" && pwd)
 NET=at-e2e-$$
 S3=at-e2e-s3-$$
-IMG=actions-template:e2e
+IMG=${E2E_IMAGE:-actions-template:e2e}
 TPL=tpl-Test
+# The work clone that change() commits in
+WORK=/mirrors/work
 STUBPATH=/harness/stubs:/opt/miniconda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 failures=0
 
@@ -40,6 +42,7 @@ mkdir -p "${W}/mirrors" "${W}/runs" "${W}/src"
 # Host-side helpers ------------------------------------------------------------------------
 hgit() { git -c safe.directory='*' "$@"; }
 gh_tip() { hgit --git-dir="${W}/mirrors/github/${TPL}.git" rev-parse master; }
+sd_tip() { hgit --git-dir="${W}/mirrors/github/templateflow.git" rev-parse master; }
 pointer() { hgit --git-dir="${W}/mirrors/github/templateflow.git" rev-parse "master:${TPL}"; }
 root_renames() { hgit --git-dir="${W}/mirrors/github/templateflow.git" show master:renames.tsv 2> /dev/null || true; }
 # Random content for file $1 (its checksum is what S3 must serve)
@@ -70,6 +73,30 @@ other_versions() {
 aws s3api list-object-versions --bucket templateflow --prefix tpl-Other/ --output text \
     --query 'sum([length(Versions || `[]`), length(DeleteMarkers || `[]`)])'
 EOF
+}
+# How many object versions and delete markers S3 holds under prefix $1
+versions() {
+    box << EOF
+aws s3api list-object-versions --bucket templateflow --prefix $(printf %q "$1") --output text \
+    --query 'sum([length(Versions || \`[]\`), length(DeleteMarkers || \`[]\`)])'
+EOF
+}
+# The remote.log lines naming a remote s3, in the template's git-annex branch on GitHub and on GIN
+s3_lines() {
+    hgit --git-dir="${W}/mirrors/github/${TPL}.git" show git-annex:remote.log | grep ' name=s3 ' || true
+    hgit -C "${W}/mirrors/gin/templateflow/${TPL}" show git-annex:remote.log | grep ' name=s3 ' || true
+}
+# One S3 remote, on GitHub and GIN, with the parameters of CLAUDE.md and without public=
+new_s3_remote() {
+    local line p
+    mapfile -t lines < <(s3_lines | sort -u)
+    (( ${#lines[@]} == 1 )) || return 1
+    line=" ${lines[0]} "
+    [[ "${line}" != *" public="* ]] || return 1
+    for p in type=S3 encryption=none bucket=templateflow exporttree=yes versioning=yes \
+        "fileprefix=${TPL}/" publicurl=https://templateflow.s3.amazonaws.com/ autoenable=true; do
+        [[ "${line}" == *" ${p} "* ]] || return 1
+    done
 }
 # HEAD paths ($@) on S3 until poll_stop, as "<epoch seconds> <path> <HTTP status>" lines
 poll_start() {
@@ -126,7 +153,7 @@ box() {
 # Commit the work tree, then push the content to GIN and the branches to GIN and GitHub
 change() {
     {
-        echo 'cd /mirrors/work'
+        printf 'cd %q\n' "${WORK}"
         cat
         echo 'git annex add -q . > /dev/null; git add -A'
         printf 'git commit -q -m %q\n' "$1"
@@ -150,6 +177,7 @@ act() {
         -e GITHUB_SHA="$(gh_tip)" -e GITHUB_RUN_ID="$1" \
         -e SECRET_KEY=dummy -e AWS_ACCESS_KEY_ID=test -e AWS_SECRET_ACCESS_KEY=test \
         -e AWS_ENDPOINT_URL=http://s3:5000 -e S3_BASE_URL=http://s3:5000/templateflow \
+        -e S3_REMOTE_PARAMS="host=s3 port=5000 protocol=http requeststyle=path" \
         "${IMG}" Harness harness@example.invalid > "${W}/runs/$1.log" 2>&1 || rc=$?
     echo "== $1 (exit ${rc}, $((SECONDS - start)) s; log: ${W}/runs/$1.log)"
 }
@@ -402,6 +430,72 @@ act 14-prefix-restored
 check "succeeds" test "${rc}" -eq 0
 check "exports what the failed run left" serves tpl-Test_from-Third_xfm.h5 xfm3
 check "updates the superdataset" test "$(pointer)" = "$(gh_tip)"
+
+# New templates, as the intake leaves them: on GitHub and GIN, with gin-src, without a remote
+# named s3, and not in the superdataset (the intake's MRG pull request adds them later)
+TPL=tpl-New
+WORK=/mirrors/new
+content new-t1w
+content new-mask
+box << 'EOF'
+new_template() {
+    local t=$1 w=$2
+    git init -q "${w}"
+    cd "${w}"
+    printf '* annex.backend=MD5E\n**/.git* annex.largefiles=nothing\n*.json annex.largefiles=nothing\n' > .gitattributes
+    git annex init -q contributor
+    echo "{\"Name\": \"${t}\"}" > template_description.json
+    cp /src/new-t1w "${t}_res-1_T1w.nii.gz"
+    git annex add -q . > /dev/null
+    git add -A
+    git commit -q -m initial
+    git clone -q "${w}" "/mirrors/gin/templateflow/${t}"
+    (cd "/mirrors/gin/templateflow/${t}" && git annex init -q gin && git annex get -q . && git checkout -q --detach)
+    git remote add gin "/mirrors/gin/templateflow/${t}"
+    git fetch -q gin
+    git remote add gin-public "https://gin.g-node.org/templateflow/${t}"
+    git config remote.gin-public.annex-uuid "$(git -C "/mirrors/gin/templateflow/${t}" config annex.uuid)"
+    GIT_CONFIG_SYSTEM=/dev/null git annex initremote -q gin-src type=git \
+        location="https://gin.g-node.org/templateflow/${t}" autoenable=true
+    git remote remove gin-public
+    git fetch -q gin
+    git annex merge -q
+    git push -q gin master git-annex
+    git clone -q --bare "${w}" "/mirrors/github/${t}.git"
+    git remote add github "/mirrors/github/${t}.git"
+    git fetch -q --all
+}
+new_template tpl-New /mirrors/new
+new_template tpl-NoGin /mirrors/nogin
+# A GIN repository that is gone (or was never created)
+rm -rf /mirrors/gin/templateflow/tpl-NoGin
+EOF
+sd_before=$(sd_tip)
+act 15-new-template
+check "succeeds" test "${rc}" -eq 0
+check "creates the S3 remote as CLAUDE.md says, on GitHub and GIN" new_s3_remote
+check "exports the template" eval 'serves tpl-New_res-1_T1w.nii.gz new-t1w && [[ "$(etag template_description.json)" != missing ]]'
+check "writes no annex-uuid object" absent annex-uuid
+check "records the export" eval 'hgit --git-dir="${W}/mirrors/github/${TPL}.git" show git-annex:export.log | grep -q "$(s3_lines | head -n 1 | cut -d" " -f1)"'
+check "skips the superdataset, saying why" eval 'logged 15-new-template "tpl-New is not in the superdataset: its update is skipped" && [[ "$(sd_tip)" == "${sd_before}" ]]'
+
+change "a mask for the new template" << 'EOF'
+cp /src/new-mask tpl-New_res-1_desc-brain_mask.nii.gz
+EOF
+act 16-new-template-again
+check "succeeds" test "${rc}" -eq 0
+check "keeps its one S3 remote" new_s3_remote
+check "does not create another" eval '! logged 16-new-template-again "is a new template"'
+check "exports the new file" serves tpl-New_res-1_desc-brain_mask.nii.gz new-mask
+check "skips the superdataset again" eval 'logged 16-new-template-again "is not in the superdataset" && [[ "$(sd_tip)" == "${sd_before}" ]]'
+
+TPL=tpl-NoGin
+act 17-missing-gin
+check "fails" test "${rc}" -ne 0
+check "says why" logged 17-missing-gin "No GIN repo"
+check "creates no S3 remote" eval '[[ -z "$(hgit --git-dir="${W}/mirrors/github/${TPL}.git" show git-annex:remote.log | grep " name=s3 ")" ]]'
+check "writes nothing to S3" test "$(versions tpl-NoGin/)" = 0
+check "leaves the superdataset alone" test "$(sd_tip)" = "${sd_before}"
 
 echo
 echo "${failures} failed check(s)"

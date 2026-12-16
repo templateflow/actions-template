@@ -344,12 +344,40 @@ git checkout -B "${BRANCH}" "${SHA}"
 git annex init "templateflow/actions-template run ${GITHUB_RUN_ID:-local}"
 
 echo "Configuring g-Node/GIN remote ..."
+GIN_URL="https://gin.g-node.org/templateflow/${TPL}"
+no_gin() {
+    echo "No GIN repo: git could not read ${GIN_URL}. Each template needs a repository" \
+        "under the templateflow organization on GIN, with its git history and annexed" \
+        "content (the intake creates it for a new template)." >&2
+    exit 1
+}
 if ! grep -q ' name=gin-src ' <<< "$(git show git-annex:remote.log)"; then
-    git annex initremote gin-src type=git autoenable=true \
-        location="https://gin.g-node.org/templateflow/${TPL}"
+    git annex initremote gin-src type=git autoenable=true location="${GIN_URL}" || no_gin
 fi
-git fetch gin-src
+git fetch gin-src || no_gin
 git annex merge
+
+# A new template has no submodule in the superdataset (the intake's MRG pull request adds it)
+# and no remote named s3, live or dead: create its S3 remote. Any other template without a
+# usable S3 remote stops below.
+echo "Reading the superdataset ..."
+sd_head="$(git rev-parse --absolute-git-dir)/superdataset-head"
+git clone -q --depth 1 --no-checkout git@github.com:templateflow/templateflow.git "${sd_head}"
+submodule=$(git -C "${sd_head}" ls-tree HEAD -- "${TPL}")
+rm -rf "${sd_head}"
+if [[ -z "${submodule}" ]] && ! grep -q ' name=s3 ' <<< "$(git show git-annex:remote.log)"; then
+    echo "${TPL} is a new template (not in the superdataset, no remote named s3): creating its S3 remote ..."
+    # S3_REMOTE_PARAMS only changes for offline tests (the test server's host, port and protocol)
+    # shellcheck disable=SC2086
+    git annex initremote s3 type=S3 encryption=none bucket=templateflow exporttree=yes \
+        versioning=yes "fileprefix=${TPL}/" publicurl=https://templateflow.s3.amazonaws.com/ \
+        autoenable=true ${S3_REMOTE_PARAMS:-}
+    # git-annex 8 writes the remote's UUID to ${TPL}/annex-uuid, even for an export remote
+    # (later versions do not), and no other template has that object: remove it
+    if s3_head annex-uuid > /dev/null; then
+        aws s3api delete-object --region us-east-1 --bucket templateflow --key "${TPL}/annex-uuid" > /dev/null
+    fi
+fi
 
 # Old S3 keys of renamed and deleted files stay: they are exported along with the template
 echo "Reading ${RENAMES} ..."
@@ -567,7 +595,11 @@ echo "Updating super-dataset ..."
 git clone git@github.com:templateflow/templateflow.git superdataset
 cd superdataset
 for _ in 1 2 3; do
-    CURRENT=$(git rev-parse "HEAD:${TPL}")
+    if ! CURRENT=$(git rev-parse -q --verify "HEAD:${TPL}"); then
+        echo "::notice::${TPL} is not in the superdataset: its update is skipped." \
+            "The intake's MRG pull request on templateflow/templateflow registers a new template."
+        exit 0
+    fi
     # Never move the pointer backwards if a later run already advanced it
     if git -C "../${TPL}" merge-base --is-ancestor "${SHA}" "${CURRENT}"; then
         echo "Super-dataset already points at ${CURRENT}, which contains ${SHA}."
