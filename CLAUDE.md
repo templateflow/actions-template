@@ -39,12 +39,12 @@ The canonical caller workflow is `update.yml` in `templateflow/gha-workflow-supe
 
 ## Remote conventions (set by the 2025-11 cleanup, templateflow/templateflow#186)
 
-Each template's `git-annex` branch should hold exactly one live S3 remote named `s3` (`type=S3 bucket=templateflow exporttree=yes versioning=yes fileprefix=<tpl>/`, no `public=` since the bucket policy is public) and a `type=git` special remote `gin-src` pointing at `https://gin.g-node.org/templateflow/<tpl>`. Older S3 remotes were marked dead and renamed `bad-<uuid>`; some are still live and `autoenable=true`, so `git annex init` enables them too. Export only ever with `--to s3`.
+Each template's `git-annex` branch should hold exactly one live S3 remote named `s3` (`type=S3 bucket=templateflow exporttree=yes versioning=yes partsize=1GiB fileprefix=<tpl>/`, no `public=` since the bucket policy is public; `partsize` because S3 takes at most 5 GB in one upload, and multipart objects have no MD5 ETag, so they are compared by size) and a `type=git` special remote `gin-src` pointing at `https://gin.g-node.org/templateflow/<tpl>`. Older S3 remotes were marked dead and renamed `bad-<uuid>`; some are still live and `autoenable=true`, so `git annex init` enables them too. Export only ever with `--to s3`.
 
 A **new template** is one with no submodule in the superdataset and no `remote.log` line naming a remote `s3`, live or dead. The intake (templateflow/actions-intake) creates its GitHub and GIN repositories with `gin-src`, and leaves the S3 remote to this action, so that there is one export implementation. On its first run the script creates the remote with exactly:
 
 ```
-git annex initremote s3 type=S3 encryption=none bucket=templateflow exporttree=yes versioning=yes fileprefix=<tpl>/ publicurl=https://templateflow.s3.amazonaws.com/ autoenable=true
+git annex initremote s3 type=S3 encryption=none bucket=templateflow exporttree=yes versioning=yes partsize=1GiB fileprefix=<tpl>/ publicurl=https://templateflow.s3.amazonaws.com/ autoenable=true
 ```
 
 With `versioning=yes`, git-annex 8 also calls `PutBucketVersioning` on the bucket, and it writes the remote's UUID to `<tpl>/annex-uuid` even for an export remote (later versions do not); the script deletes that object. A template that is in the superdataset, or whose `remote.log` names a remote `s3`, never gets a new one: it goes through the checks below. A run that fails after `initremote` but before pushing the `git-annex` branch leaves no record of the remote, and the next run creates it again.

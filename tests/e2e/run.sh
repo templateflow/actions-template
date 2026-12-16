@@ -94,7 +94,8 @@ new_s3_remote() {
     line=" ${lines[0]} "
     [[ "${line}" != *" public="* ]] || return 1
     for p in type=S3 encryption=none bucket=templateflow exporttree=yes versioning=yes \
-        "fileprefix=${TPL}/" publicurl=https://templateflow.s3.amazonaws.com/ autoenable=true; do
+        partsize=1GiB "fileprefix=${TPL}/" publicurl=https://templateflow.s3.amazonaws.com/ \
+        autoenable=true; do
         [[ "${line}" == *" ${p} "* ]] || return 1
     done
 }

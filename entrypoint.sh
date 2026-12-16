@@ -367,11 +367,12 @@ submodule=$(git -C "${sd_head}" ls-tree HEAD -- "${TPL}")
 rm -rf "${sd_head}"
 if [[ -z "${submodule}" ]] && ! grep -q ' name=s3 ' <<< "$(git show git-annex:remote.log)"; then
     echo "${TPL} is a new template (not in the superdataset, no remote named s3): creating its S3 remote ..."
+    # partsize: S3 takes at most 5 GB in one upload, and some templates have larger files.
     # S3_REMOTE_PARAMS only changes for offline tests (the test server's host, port and protocol)
     # shellcheck disable=SC2086
     git annex initremote s3 type=S3 encryption=none bucket=templateflow exporttree=yes \
-        versioning=yes "fileprefix=${TPL}/" publicurl=https://templateflow.s3.amazonaws.com/ \
-        autoenable=true ${S3_REMOTE_PARAMS:-}
+        versioning=yes partsize=1GiB "fileprefix=${TPL}/" \
+        publicurl=https://templateflow.s3.amazonaws.com/ autoenable=true ${S3_REMOTE_PARAMS:-}
     # git-annex 8 writes the remote's UUID to ${TPL}/annex-uuid, even for an export remote
     # (later versions do not), and no other template has that object: remove it
     if s3_head annex-uuid > /dev/null; then
