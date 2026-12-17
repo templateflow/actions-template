@@ -1,11 +1,18 @@
-# Container image that runs your code
-FROM ghcr.io/courtois-neuromod/datalad:main
+# Container image that runs the dataset tests
+# Adapted from https://github.com/courtois-neuromod/datalad-docker (MIT License)
+FROM alpine:3.25.1 AS builder
+
+RUN apk add --no-cache curl bzip2 gcc libffi-dev musl-dev python3 python3-dev
+RUN python3 -m venv /opt/venv && source /opt/venv/bin/activate && \
+  pip install --no-cache-dir datalad pytest pytest-order pytest-subtests ssh_agent_setup
+
+FROM alpine:3.25.1
+RUN apk add --no-cache git openssh-client git-annex python3
+COPY --from=builder /opt/venv /opt/venv
+
+ENV PATH=/opt/venv/bin:$PATH
 
 ADD . /actions
 WORKDIR /work
-RUN source /opt/venv/bin/activate && python -m pip install --no-cache-dir pytest-order pytest-subtests
-
-ENV PATH=/opt/venv/bin/:$PATH
-
 
 ENTRYPOINT ["pytest", "-s", "--log-cli-level", "WARN", "/actions/tests"]
